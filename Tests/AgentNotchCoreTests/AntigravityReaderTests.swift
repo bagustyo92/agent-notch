@@ -265,4 +265,85 @@ import Testing
         #expect(AntigravityReader.parseTimestamp("") == nil)
         #expect(AntigravityReader.parseTimestamp("not-a-date") == nil)
     }
+
+    @Test func discoversOrcaAgySessionDirectoriesDynamicallyIncludingSpacesInPath() throws {
+        let root = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let orcaSessionsRoot = root
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("Application Support", isDirectory: true)
+            .appendingPathComponent("orca", isDirectory: true)
+            .appendingPathComponent("agy-sessions", isDirectory: true)
+
+        // 1. Live running Orca session (checkpointed WAL, no -shm/-wal on disk)
+        let runningDir = orcaSessionsRoot.appendingPathComponent("00112233445566778899aabbccddeeff", isDirectory: true)
+        try createDB(in: runningDir, rows: [
+            RowSeed(id: "orca-running", title: "Fix Orca Antigravity", status: "CASCADE_RUN_STATUS_RUNNING",
+                    notFullyIdle: 1, lastModified: isoString(t0.addingTimeInterval(-10)),
+                    lastUserInput: isoString(t0.addingTimeInterval(-60))),
+        ], keepWALOpen: false)
+
+        // 2. Live idle Orca session whose DB hasn't been touched in 2 hours -> must still be discovered via live process
+        let idleDir = orcaSessionsRoot.appendingPathComponent("11223344556677889900aabbccddeeff", isDirectory: true)
+        let idleWriter = try createDB(in: idleDir, rows: [
+            RowSeed(id: "orca-live-idle", title: "Idle Orca Chat", status: "CASCADE_RUN_STATUS_IDLE",
+                    lastModified: isoString(t0.addingTimeInterval(-7200)),
+                    lastUserInput: isoString(t0.addingTimeInterval(-7300))),
+        ], keepWALOpen: true)
+        defer { if let idleWriter { sqlite3_close(idleWriter) } }
+        let oldDate = Date().addingTimeInterval(-7200)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: idleDir.appendingPathComponent("conversation_summaries.db").path)
+        try? FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: idleDir.appendingPathComponent("conversation_summaries.db-wal").path)
+
+        // 3. Recently ended Orca session without live process -> included as done with .orca fallback source
+        let endedDir = orcaSessionsRoot.appendingPathComponent("aaaa1111222233334444555566667777", isDirectory: true)
+        try createDB(in: endedDir, rows: [
+            RowSeed(id: "orca-recent-done", title: "Finished Orca Chat", status: "CASCADE_RUN_STATUS_IDLE",
+                    lastModified: isoString(t0.addingTimeInterval(-120)),
+                    lastUserInput: isoString(t0.addingTimeInterval(-300))),
+        ], keepWALOpen: false)
+
+        let reader = AntigravityReader(
+            surfaces: [],
+            dynamicRoots: [AntigravitySurfaceRoot(name: "orca", directory: orcaSessionsRoot)],
+            processScanner: {
+                [
+                    "orca-running": AntigravityProcessInfo(
+                        pid: 6001, executablePath: "/Users/dev/.local/bin/agy", source: .orca,
+                        startedAt: t0.addingTimeInterval(-120), appDataDirectory: runningDir.path
+                    ),
+                    "orca-live-idle": AntigravityProcessInfo(
+                        pid: 6002, executablePath: "/Users/dev/.local/bin/agy", source: .orca,
+                        startedAt: t0.addingTimeInterval(-7500), appDataDirectory: idleDir.path
+                    ),
+                ]
+            },
+            branchResolver: { _ in "main" }
+        )
+
+        let snap = reader.read(now: t0)
+        let byId = Dictionary(uniqueKeysWithValues: snap.sessions.map { ($0.sessionId, $0) })
+        #expect(Set(byId.keys) == ["orca-running", "orca-live-idle", "orca-recent-done"])
+        #expect(byId["orca-running"]?.mappedStatus == .working)
+        #expect(byId["orca-running"]?.sourceHint == .orca)
+        #expect(byId["orca-running"]?.transcriptURL?.path.hasSuffix("/Library/Application Support/orca/agy-sessions/00112233445566778899aabbccddeeff/brain/orca-running/.system_generated/logs/transcript.jsonl") == true)
+        #expect(byId["orca-live-idle"]?.mappedStatus == .idle)
+        #expect(byId["orca-live-idle"]?.sourceHint == .orca)
+        #expect(byId["orca-recent-done"]?.mappedStatus == .done)
+        #expect(byId["orca-recent-done"]?.sourceHint == .orca)
+
+        // R1: strictly read-only — checkpointed DBs must not gain -shm/-wal sidecars
+        #expect(!FileManager.default.fileExists(atPath: runningDir.appendingPathComponent("conversation_summaries.db-shm").path))
+        #expect(!FileManager.default.fileExists(atPath: runningDir.appendingPathComponent("conversation_summaries.db-wal").path))
+
+        // 4. A brand-new Orca session directory created after reader init is picked up on the next read
+        let newDir = orcaSessionsRoot.appendingPathComponent("bbbb9999888877776666555544443333", isDirectory: true)
+        try createDB(in: newDir, rows: [
+            RowSeed(id: "orca-new", title: "Brand New Session", status: "CASCADE_RUN_STATUS_RUNNING",
+                    notFullyIdle: 1, lastModified: isoString(t0.addingTimeInterval(-2)),
+                    lastUserInput: isoString(t0.addingTimeInterval(-5))),
+        ], keepWALOpen: false)
+        let snap2 = reader.read(now: t0)
+        #expect(Set(snap2.sessions.map(\.sessionId)).contains("orca-new"))
+    }
 }

@@ -69,7 +69,10 @@ public final class Monitor {
         self.sessionsDirectory = sessionsDirectory
         self.projectsDirectory = projectsDirectory
         self.antigravityReader = antigravityReader
-        self.antigravityWatchPaths = antigravityWatchPaths ?? (antigravityReader?.surfaces.map(\.directory.path) ?? [])
+        self.antigravityWatchPaths = antigravityWatchPaths ?? (
+            (antigravityReader?.surfaces.map(\.directory.path) ?? [])
+                + (antigravityReader?.dynamicRoots.map(\.directory.path) ?? [])
+        )
         self.probe = probe
         self.transcriptLocator = transcriptLocator ?? Monitor.locator(projectsDirectory: projectsDirectory)
         self.transcriptModifiedAt = transcriptModifiedAt
@@ -77,7 +80,7 @@ public final class Monitor {
         self.livenessInterval = livenessInterval
     }
 
-    /// Production wiring under `~/.claude` (F2, F5) and `~/.gemini/antigravity*`.
+    /// Production wiring under `~/.claude` (F2, F5), `~/.gemini/antigravity*`, and Orca's `agy-sessions`.
     public convenience init(home: URL = FileManager.default.homeDirectoryForCurrentUser, store: SessionStore = SessionStore()) {
         let claude = home.appendingPathComponent(".claude", isDirectory: true)
         let sessions = claude.appendingPathComponent("sessions", isDirectory: true)
@@ -85,11 +88,21 @@ public final class Monitor {
         let reader = AntigravityReader(home: home)
         let fm = FileManager.default
         let geminiDir = home.appendingPathComponent(".gemini", isDirectory: true)
-        let surfacePaths = reader.surfaces.map(\.directory.path).filter { fm.fileExists(atPath: $0) }
-        let watchPaths: [String] = if fm.fileExists(atPath: geminiDir.path) {
-            [geminiDir.path]
+        var watchPaths: [String] = []
+        if fm.fileExists(atPath: geminiDir.path) {
+            watchPaths.append(geminiDir.path)
         } else {
-            surfacePaths
+            watchPaths.append(contentsOf: reader.surfaces.map(\.directory.path).filter { fm.fileExists(atPath: $0) })
+        }
+        for root in reader.dynamicRoots {
+            if fm.fileExists(atPath: root.directory.path) {
+                if !watchPaths.contains(root.directory.path) { watchPaths.append(root.directory.path) }
+            } else {
+                let parent = root.directory.deletingLastPathComponent()
+                if fm.fileExists(atPath: parent.path), !watchPaths.contains(parent.path) {
+                    watchPaths.append(parent.path)
+                }
+            }
         }
         self.init(
             store: store,
