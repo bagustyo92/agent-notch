@@ -48,6 +48,7 @@ extension Source {
         switch appDataDirName {
         case "antigravity": return .antigravityApp
         case "antigravity-ide": return .antigravityIDE
+        case "orca": return .orca
         default: return .unknown
         }
     }
@@ -60,13 +61,22 @@ public struct AntigravityProcessInfo: Sendable, Equatable {
     public var source: Source
     public var tty: String?
     public var startedAt: Date?
+    public var appDataDirectory: String?
 
-    public init(pid: Int32, executablePath: String, source: Source, tty: String? = nil, startedAt: Date? = nil) {
+    public init(
+        pid: Int32,
+        executablePath: String,
+        source: Source,
+        tty: String? = nil,
+        startedAt: Date? = nil,
+        appDataDirectory: String? = nil
+    ) {
         self.pid = pid
         self.executablePath = executablePath
         self.source = source
         self.tty = tty
         self.startedAt = startedAt
+        self.appDataDirectory = appDataDirectory
     }
 }
 
@@ -245,31 +255,77 @@ public enum ProcessProbe {
         return paths
     }
 
-    /// Extracts an Antigravity conversation id from an open path under `~/.gemini/<app_dir>/`:
+    struct AntigravityPathMatch: Equatable {
+        let id: String
+        let isDatabase: Bool
+        let appDataDirectory: String
+        let surfaceName: String
+    }
+
+    /// Extracts an Antigravity conversation id from an open path under either:
+    /// - `~/.gemini/{antigravity-cli,antigravity,antigravity-ide}/`
+    /// - `~/Library/Application Support/orca/agy-sessions/<sessionHash>/`
+    /// Matches:
     /// - `conversations/<id>.db`, `.db-shm`, `.db-wal` (strongest ownership signal)
     /// - `brain/<id>` or `brain/<id>/{.system_generated,scratch,.user_uploaded}` (directory handles)
     /// Arbitrary artifact reads (`brain/<other>/plan.md`) are ignored so cross-session reads don't false-match.
     public static func antigravityConversationId(fromPath path: String) -> (id: String, isDatabase: Bool)? {
+        guard let match = antigravityPathMatch(fromPath: path) else { return nil }
+        return (match.id, match.isDatabase)
+    }
+
+    static func antigravityPathMatch(fromPath path: String) -> AntigravityPathMatch? {
         let components = path.split(separator: "/").map(String.init)
-        guard let geminiIdx = components.firstIndex(of: ".gemini"),
-              geminiIdx + 3 < components.count else { return nil }
-        let appDir = components[geminiIdx + 1]
-        guard appDir == "antigravity-cli" || appDir == "antigravity" || appDir == "antigravity-ide" else { return nil }
-        let kind = components[geminiIdx + 2]
-        let target = components[geminiIdx + 3]
-        if kind == "conversations", components.count == geminiIdx + 4 {
+        let prefix = path.hasPrefix("/") ? "/" : ""
+        let surfaceEnd: Int
+        let surfaceName: String
+
+        if let geminiIdx = components.firstIndex(of: ".gemini"),
+           geminiIdx + 3 < components.count
+        {
+            let appDir = components[geminiIdx + 1]
+            guard appDir == "antigravity-cli" || appDir == "antigravity" || appDir == "antigravity-ide" else { return nil }
+            surfaceEnd = geminiIdx + 1
+            surfaceName = appDir
+        } else if let orcaEnd = orcaAgySessionSurfaceEnd(in: components),
+                  orcaEnd + 2 < components.count
+        {
+            surfaceEnd = orcaEnd
+            surfaceName = "orca"
+        } else {
+            return nil
+        }
+
+        let appDataDir = prefix + components[0...surfaceEnd].joined(separator: "/")
+        let kind = components[surfaceEnd + 1]
+        let target = components[surfaceEnd + 2]
+        if kind == "conversations", components.count == surfaceEnd + 3 {
             for suffix in [".db-shm", ".db-wal", ".db"] where target.hasSuffix(suffix) {
                 let id = String(target.dropLast(suffix.count))
-                return isValidConversationId(id) ? (id, true) : nil
+                return isValidConversationId(id)
+                    ? AntigravityPathMatch(id: id, isDatabase: true, appDataDirectory: appDataDir, surfaceName: surfaceName)
+                    : nil
             }
             return nil
         }
         if kind == "brain", isValidConversationId(target) {
-            if components.count == geminiIdx + 4 { return (target, false) }
-            let child = components[geminiIdx + 4]
-            if child == ".system_generated" || child == "scratch" || child == ".user_uploaded" {
-                return (target, false)
+            if components.count == surfaceEnd + 3 {
+                return AntigravityPathMatch(id: target, isDatabase: false, appDataDirectory: appDataDir, surfaceName: surfaceName)
             }
+            let child = components[surfaceEnd + 3]
+            if child == ".system_generated" || child == "scratch" || child == ".user_uploaded" {
+                return AntigravityPathMatch(id: target, isDatabase: false, appDataDirectory: appDataDir, surfaceName: surfaceName)
+            }
+        }
+        return nil
+    }
+
+    /// Returns the index of `<sessionHash>` in `.../orca/agy-sessions/<sessionHash>/...`.
+    private static func orcaAgySessionSurfaceEnd(in components: [String]) -> Int? {
+        guard components.count >= 5 else { return nil }
+        for i in 0..<(components.count - 2) where components[i] == "orca" && components[i + 1] == "agy-sessions" {
+            let sessionDir = components[i + 2]
+            if isValidConversationId(sessionDir) { return i + 2 }
         }
         return nil
     }
@@ -297,32 +353,43 @@ public enum ProcessProbe {
         var result: [String: (info: AntigravityProcessInfo, isDatabase: Bool)] = [:]
         for pid in allPids() {
             guard let exe = executablePath(pid), isAntigravityExecutable(exe) else { continue }
-            var matched: [String: Bool] = [:]
+            var matched: [String: AntigravityPathMatch] = [:]
             for path in openPaths(pid) {
-                guard let hit = antigravityConversationId(fromPath: path) else { continue }
-                matched[hit.id] = (matched[hit.id] ?? false) || hit.isDatabase
+                guard let hit = antigravityPathMatch(fromPath: path) else { continue }
+                if let prev = matched[hit.id] {
+                    if !prev.isDatabase && hit.isDatabase { matched[hit.id] = hit }
+                } else {
+                    matched[hit.id] = hit
+                }
             }
             guard !matched.isEmpty else { continue }
             let procTty = tty(pid)
             let ancestors = ancestorPaths(pid)
-            let source = Source.classifyAntigravity(executablePath: exe, ancestorPaths: ancestors, tty: procTty)
-            let info = AntigravityProcessInfo(
-                pid: pid,
-                executablePath: exe,
-                source: source,
-                tty: procTty,
-                startedAt: startTime(pid)
-            )
-            for (convId, isDB) in matched {
+            let startedAt = startTime(pid)
+            for (convId, hit) in matched {
+                let source = Source.classifyAntigravity(
+                    executablePath: exe,
+                    ancestorPaths: ancestors,
+                    tty: procTty,
+                    appDataDirName: hit.surfaceName
+                )
+                let info = AntigravityProcessInfo(
+                    pid: pid,
+                    executablePath: exe,
+                    source: source,
+                    tty: procTty,
+                    startedAt: startedAt,
+                    appDataDirectory: hit.appDataDirectory
+                )
                 if let prev = result[convId] {
-                    if prev.isDatabase && !isDB { continue }
-                    if prev.isDatabase == isDB {
+                    if prev.isDatabase && !hit.isDatabase { continue }
+                    if prev.isDatabase == hit.isDatabase {
                         let prevStart = prev.info.startedAt ?? .distantPast
                         let nextStart = info.startedAt ?? .distantPast
                         if nextStart < prevStart || (nextStart == prevStart && info.pid <= prev.info.pid) { continue }
                     }
                 }
-                result[convId] = (info, isDB)
+                result[convId] = (info, hit.isDatabase)
             }
         }
         return result.mapValues(\.info)

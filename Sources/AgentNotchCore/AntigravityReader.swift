@@ -30,6 +30,27 @@ public struct AntigravitySurface: Sendable, Equatable {
     }
 }
 
+/// A container directory whose immediate subdirectories are per-session Antigravity app-data
+/// directories (e.g. `~/Library/Application Support/orca/agy-sessions/<sessionHash>`).
+public struct AntigravitySurfaceRoot: Sendable, Equatable {
+    public var name: String
+    public var directory: URL
+
+    public init(name: String, directory: URL) {
+        self.name = name
+        self.directory = directory
+    }
+
+    public static func defaults(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [AntigravitySurfaceRoot] {
+        let orcaAgy = home
+            .appendingPathComponent("Library", isDirectory: true)
+            .appendingPathComponent("Application Support", isDirectory: true)
+            .appendingPathComponent("orca", isDirectory: true)
+            .appendingPathComponent("agy-sessions", isDirectory: true)
+        return [AntigravitySurfaceRoot(name: "orca", directory: orcaAgy)]
+    }
+}
+
 /// One child conversation row from `conversation_summaries.db`, attached to a root Antigravity session.
 public struct AntigravitySubagent: Sendable, Equatable {
     public var id: String
@@ -65,12 +86,13 @@ public struct AntigravitySnapshot: Sendable, Equatable {
     }
 }
 
-/// Strictly read-only SQLite reader for Antigravity (`~/.gemini/{antigravity-cli,antigravity,antigravity-ide}`).
+/// Strictly read-only SQLite reader for Antigravity (`~/.gemini/{antigravity-cli,antigravity,antigravity-ide}`
+/// and per-session containers such as `~/Library/Application Support/orca/agy-sessions/*`).
 ///
 /// Follows R1–R8:
 /// - Opens `conversation_summaries.db` with `SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX`
 ///   (`mode=ro`, falling back to `mode=ro&immutable=1` when a checkpointed WAL DB has no `-shm` on disk)
-///   so AgentNotch never creates or writes any file under `~/.gemini/`.
+///   so AgentNotch never creates or writes any file under `~/.gemini/` or Orca's app-data directories.
 /// - Reads ONLY safe metadata columns; never reads `raw_summary`, `preview`, or `conversations_fts` (R4).
 /// - Applies the hybrid live-process + active-status filter, 30-min stale-running guard, and 10-min
 ///   recently-ended linger window.
@@ -84,6 +106,7 @@ public struct AntigravityReader: Sendable {
     public static let defaultRecentLingerWindow: TimeInterval = 600
 
     public let surfaces: [AntigravitySurface]
+    public let dynamicRoots: [AntigravitySurfaceRoot]
     private let staleRunningWindow: TimeInterval
     private let recentLingerWindow: TimeInterval
     private let processScanner: ProcessScanner
@@ -91,12 +114,14 @@ public struct AntigravityReader: Sendable {
 
     public init(
         surfaces: [AntigravitySurface],
+        dynamicRoots: [AntigravitySurfaceRoot] = [],
         staleRunningWindow: TimeInterval = AntigravityReader.defaultStaleRunningWindow,
         recentLingerWindow: TimeInterval = AntigravityReader.defaultRecentLingerWindow,
         processScanner: @escaping ProcessScanner = ProcessProbe.antigravityProcesses,
         branchResolver: @escaping BranchResolver = GitBranchReader.branch(forDirectory:)
     ) {
         self.surfaces = surfaces
+        self.dynamicRoots = dynamicRoots
         self.staleRunningWindow = staleRunningWindow
         self.recentLingerWindow = recentLingerWindow
         self.processScanner = processScanner
@@ -104,7 +129,10 @@ public struct AntigravityReader: Sendable {
     }
 
     public init(home: URL = FileManager.default.homeDirectoryForCurrentUser) {
-        self.init(surfaces: AntigravitySurface.defaults(home: home))
+        self.init(
+            surfaces: AntigravitySurface.defaults(home: home),
+            dynamicRoots: AntigravitySurfaceRoot.defaults(home: home)
+        )
     }
 
     /// Safe metadata columns only (never `raw_summary`, `preview`, or `conversations_fts`, R4).
@@ -132,12 +160,52 @@ public struct AntigravityReader: Sendable {
 
     public func read(now: Date = Date()) -> AntigravitySnapshot {
         let fm = FileManager.default
-        let existingSurfaces = surfaces.filter { fm.fileExists(atPath: $0.databaseURL.path) }
-        guard !existingSurfaces.isEmpty else { return AntigravitySnapshot() }
+        let existingStatic = surfaces.filter { fm.fileExists(atPath: $0.databaseURL.path) }
+        let existingDynamicRoots = dynamicRoots.filter { fm.fileExists(atPath: $0.directory.path) }
+        guard !existingStatic.isEmpty || !existingDynamicRoots.isEmpty else { return AntigravitySnapshot() }
 
         let liveProcesses = processScanner()
+        let liveAppDataDirs = Set(liveProcesses.values.compactMap(\.appDataDirectory).flatMap { raw -> [String] in
+            let url = URL(fileURLWithPath: raw)
+            return [url.standardizedFileURL.path, url.resolvingSymlinksInPath().path]
+        })
+
+        var surfacesToQuery: [AntigravitySurface] = []
+        var seenDBPaths = Set<String>()
+        for surface in existingStatic {
+            let dbKey = surface.databaseURL.resolvingSymlinksInPath().path
+            if seenDBPaths.insert(dbKey).inserted {
+                surfacesToQuery.append(surface)
+            }
+        }
+
+        let freshnessCutoff = max(staleRunningWindow, recentLingerWindow) + 300
+        let wallNow = Date()
+        for root in existingDynamicRoots {
+            guard let children = try? fm.contentsOfDirectory(
+                at: root.directory,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for child in children {
+                let surface = AntigravitySurface(name: root.name, directory: child)
+                guard fm.fileExists(atPath: surface.databaseURL.path) else { continue }
+                let dirStd = child.standardizedFileURL.path
+                let dirResolved = child.resolvingSymlinksInPath().path
+                let hasLiveProcess = liveAppDataDirs.contains(dirStd) || liveAppDataDirs.contains(dirResolved)
+                if !hasLiveProcess, !Self.isRecentlyTouched(databaseURL: surface.databaseURL, now: now, wallNow: wallNow, cutoff: freshnessCutoff, fm: fm) {
+                    continue
+                }
+                let dbKey = surface.databaseURL.resolvingSymlinksInPath().path
+                if seenDBPaths.insert(dbKey).inserted {
+                    surfacesToQuery.append(surface)
+                }
+            }
+        }
+        guard !surfacesToQuery.isEmpty else { return AntigravitySnapshot() }
+
         var rowsById: [String: RawRow] = [:]
-        for surface in existingSurfaces {
+        for surface in surfacesToQuery {
             for row in queryDatabase(at: surface.databaseURL, surface: surface) {
                 if let prev = rowsById[row.conversationId] {
                     let prevTime = prev.lastModifiedTime ?? .distantPast
@@ -294,6 +362,25 @@ public struct AntigravityReader: Sendable {
         case (nil, let y?): y
         case (nil, nil): nil
         }
+    }
+
+    /// Cheap mtime pre-filter for per-session dynamic roots (e.g. `orca/agy-sessions/*`) so old
+    /// archived session directories without a live process never open SQLite.
+    private static func isRecentlyTouched(
+        databaseURL: URL,
+        now: Date,
+        wallNow: Date,
+        cutoff: TimeInterval,
+        fm: FileManager
+    ) -> Bool {
+        let paths = [databaseURL.path, databaseURL.path + "-wal"]
+        var newest: Date?
+        for path in paths {
+            guard let mtime = (try? fm.attributesOfItem(atPath: path))?[.modificationDate] as? Date else { continue }
+            newest = newest.map { max($0, mtime) } ?? mtime
+        }
+        guard let newest else { return true }
+        return now.timeIntervalSince(newest) < cutoff || wallNow.timeIntervalSince(newest) < cutoff
     }
 
     // MARK: - SQLite Read-Only Query

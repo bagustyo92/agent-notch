@@ -134,6 +134,7 @@ import Testing
         ) == .antigravityIDE)
         #expect(Source.classifyAntigravity(executablePath: nil, appDataDirName: "antigravity") == .antigravityApp)
         #expect(Source.classifyAntigravity(executablePath: nil, appDataDirName: "antigravity-ide") == .antigravityIDE)
+        #expect(Source.classifyAntigravity(executablePath: nil, appDataDirName: "orca") == .orca)
         #expect(Source.classifyAntigravity(executablePath: nil, appDataDirName: "antigravity-cli") == .unknown)
     }
 
@@ -160,17 +161,28 @@ import Testing
         // State DB itself and cross-session artifact reads must not match
         #expect(ProcessProbe.antigravityConversationId(fromPath: "/Users/dev/.gemini/antigravity-cli/conversation_summaries.db") == nil)
         #expect(ProcessProbe.antigravityConversationId(fromPath: "/Users/dev/.gemini/antigravity-cli/brain/\(convId)/plan.md") == nil)
+
+        // Orca per-session app-data directories (`~/Library/Application Support/orca/agy-sessions/<hash>/`)
+        let orcaBase = "/Users/dev/Library/Application Support/orca/agy-sessions/00112233445566778899aabbccddeeff"
+        let orcaDB = ProcessProbe.antigravityPathMatch(fromPath: "\(orcaBase)/conversations/\(convId).db")
+        #expect(orcaDB == ProcessProbe.AntigravityPathMatch(id: convId, isDatabase: true, appDataDirectory: orcaBase, surfaceName: "orca"))
+        let orcaWal = ProcessProbe.antigravityConversationId(fromPath: "\(orcaBase)/conversations/\(convId).db-wal")
+        #expect(orcaWal?.id == convId && orcaWal?.isDatabase == true)
+        let orcaBrain = ProcessProbe.antigravityPathMatch(fromPath: "\(orcaBase)/brain/\(convId)/.system_generated")
+        #expect(orcaBrain == ProcessProbe.AntigravityPathMatch(id: convId, isDatabase: false, appDataDirectory: orcaBase, surfaceName: "orca"))
+        #expect(ProcessProbe.antigravityConversationId(fromPath: "\(orcaBase)/conversation_summaries.db") == nil)
+        #expect(ProcessProbe.antigravityConversationId(fromPath: "\(orcaBase)/brain/\(convId)/plan.md") == nil)
     }
 
     @Test func mapsLiveAntigravityProcessesByConversationId() {
         let t0 = Date(timeIntervalSince1970: 1_792_900_000)
+        let orcaBase = "/Users/dev/Library/Application Support/orca/agy-sessions/00112233445566778899aabbccddeeff"
         let mapped = ProcessProbe.antigravityProcesses(
-            allPids: { [100, 200, 300] },
+            allPids: { [100, 200, 300, 400] },
             executablePath: { pid in
                 switch pid {
                 case 100: "/Users/dev/.local/bin/claude"
-                case 200: "/Users/dev/.local/bin/agy"
-                case 300: "/Users/dev/.local/bin/agy"
+                case 200, 300, 400: "/Users/dev/.local/bin/agy"
                 default: nil
                 }
             },
@@ -178,6 +190,7 @@ import Testing
                 switch pid {
                 case 200: ["/Users/dev/.gemini/antigravity-cli/brain/conv-orca/.system_generated"]
                 case 300: ["/Users/dev/.gemini/antigravity-cli/conversations/conv-term.db-shm"]
+                case 400: ["\(orcaBase)/conversations/conv-orca-dir.db", "\(orcaBase)/brain/conv-orca-dir"]
                 default: []
                 }
             },
@@ -187,8 +200,18 @@ import Testing
             tty: { pid in pid == 300 ? "ttys005" : nil },
             startTime: { _ in t0 }
         )
-        #expect(mapped["conv-orca"] == AntigravityProcessInfo(pid: 200, executablePath: "/Users/dev/.local/bin/agy", source: .orca, tty: nil, startedAt: t0))
-        #expect(mapped["conv-term"] == AntigravityProcessInfo(pid: 300, executablePath: "/Users/dev/.local/bin/agy", source: .terminal, tty: "ttys005", startedAt: t0))
-        #expect(mapped.count == 2)
+        #expect(mapped["conv-orca"] == AntigravityProcessInfo(
+            pid: 200, executablePath: "/Users/dev/.local/bin/agy", source: .orca, tty: nil, startedAt: t0,
+            appDataDirectory: "/Users/dev/.gemini/antigravity-cli"
+        ))
+        #expect(mapped["conv-term"] == AntigravityProcessInfo(
+            pid: 300, executablePath: "/Users/dev/.local/bin/agy", source: .terminal, tty: "ttys005", startedAt: t0,
+            appDataDirectory: "/Users/dev/.gemini/antigravity-cli"
+        ))
+        #expect(mapped["conv-orca-dir"] == AntigravityProcessInfo(
+            pid: 400, executablePath: "/Users/dev/.local/bin/agy", source: .orca, tty: nil, startedAt: t0,
+            appDataDirectory: orcaBase
+        ))
+        #expect(mapped.count == 3)
     }
 }

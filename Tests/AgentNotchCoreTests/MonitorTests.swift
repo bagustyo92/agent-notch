@@ -272,4 +272,75 @@ final class AliveSet: @unchecked Sendable {
         #expect(store.sessions[0].provider == .antigravity)
         #expect(store.sessions[0].status == .working)
     }
+
+    @Test func monitorDiscoversOrcaAgySessionsAndAttachesTranscript() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agentnotch-orca-ag-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let orcaRoot = root.appendingPathComponent("Library/Application Support/orca/agy-sessions", isDirectory: true)
+        let sessionDir = orcaRoot.appendingPathComponent("00112233445566778899aabbccddeeff", isDirectory: true)
+        let convId = "orca-ag-1"
+        let transcriptDir = sessionDir.appendingPathComponent("brain/\(convId)/.system_generated/logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: transcriptDir, withIntermediateDirectories: true)
+        try fixtureData("antigravity-transcript.jsonl").write(to: transcriptDir.appendingPathComponent("transcript.jsonl"))
+
+        let dbURL = sessionDir.appendingPathComponent("conversation_summaries.db")
+        var db: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+        let handle = try #require(db)
+        #expect(sqlite3_exec(handle, """
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE conversation_summaries (
+                conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT "",
+                last_modified_time datetime NOT NULL, workspace_uris text NOT NULL,
+                status text NOT NULL DEFAULT "", agent_name text NOT NULL DEFAULT "",
+                parent_conversation_id text NOT NULL DEFAULT "", nesting_depth integer NOT NULL DEFAULT 0,
+                not_fully_idle numeric NOT NULL DEFAULT false, killed numeric NOT NULL DEFAULT false,
+                last_user_input_time datetime NOT NULL
+            );
+            """, nil, nil, nil) == SQLITE_OK)
+        let iso = ISO8601DateFormatter().string(from: t0)
+        #expect(sqlite3_exec(handle, """
+            INSERT INTO conversation_summaries VALUES (
+                '\(convId)', 'Orca Antigravity Session', '\(iso)', '["file:///Users/dev/work/ag-repo"]',
+                'CASCADE_RUN_STATUS_RUNNING', '', '', 0, 1, 0, '\(iso)'
+            );
+            """, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(handle)
+
+        let store = SessionStore()
+        let emptyClaude = SessionLister(command: StubCommand(.success([])), registry: RegistryReader(directory: fixture("nope")), minInterval: 0)
+        let agReader = AntigravityReader(
+            surfaces: [],
+            dynamicRoots: [AntigravitySurfaceRoot(name: "orca", directory: orcaRoot)],
+            processScanner: {
+                [convId: AntigravityProcessInfo(
+                    pid: 9100, executablePath: "/Users/dev/.local/bin/agy", source: .orca,
+                    startedAt: t0, appDataDirectory: sessionDir.path
+                )]
+            },
+            branchResolver: { _ in "fix/orca-ag" }
+        )
+        let monitor = Monitor(
+            store: store, lister: emptyClaude,
+            sessionsDirectory: fixture("nope"), projectsDirectory: fixture("nope"),
+            probe: { _ in (.unknown, nil) }, transcriptLocator: { _ in nil },
+            transcriptModifiedAt: { _ in nil }, isAlive: { _ in true },
+            antigravityReader: agReader
+        )
+
+        await monitor.refresh(now: t0)
+        for _ in 0..<40 where store.session(id: convId)?.model == nil { try await Task.sleep(for: .milliseconds(50)) }
+
+        let session = try #require(store.session(id: convId))
+        #expect(session.provider == .antigravity)
+        #expect(session.source == .orca)
+        #expect(session.branch == "fix/orca-ag")
+        #expect(session.aiTitle == "Orca Antigravity Session")
+        #expect(session.model == "gemini-4-neon")
+        #expect(session.effort == "high")
+        #expect(session.contextTokens == 120_000)
+        #expect(session.activity == Activity(full: "Run · Unit test execution", brief: "Run"))
+    }
 }
