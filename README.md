@@ -90,11 +90,13 @@ Nothing runs in the background or on launch.
 
 - **Notch.** While anything runs, the notch grows a little on both sides: animated dots and the
   number of working sessions on the left, an orange count of sessions that need you on the right
-  (or a green check right after a turn finishes). When a session starts working or needs you, the
-  notch opens a compact live strip with just those sessions and their subagents; it stays until you
-  hover it. A session close to auto-compact shows `· 81% ctx` there. Hover (or click) for the full
-  list, grouped into **Needs you**, **Working** and **Done**; move the pointer away to close it. Macs
-  without a notch get a small pill at the top of the screen.
+  (or a green check right after a turn finishes). When a session starts working, needs you, or
+  finishes a turn, the notch opens a compact live strip with just those sessions and their
+  subagents for 5 seconds, then automatically collapses back to the compact sides (like iOS Dynamic
+  Island); any new transition resets the 5-second timer, and hovering expands it. A session close to
+  auto-compact shows `· 81% ctx` there. Hover (or click) for the full list, grouped into **Needs
+  you**, **Working** and **Done**; move the pointer away to close it. Macs without a notch get a
+  small pill at the top of the screen.
 - **Menu bar.** A little bot with the notch's status beside it, only what is live: blue dots and the
   number working, an orange dot and the number that need you, or a green check right after a turn
   finishes. Two of them stack; idle shows the bot alone. The bot turns orange when something waits.

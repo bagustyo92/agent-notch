@@ -212,16 +212,16 @@ private func listed(_ id: String, pid: Int32? = 1, kind: SessionKind = .interact
 @Suite struct SessionStoreTurns {
     let store = SessionStore(testedVersion: "2.1.310")
 
-    @Test func finishedTurnIsStampedAndLiveForFourSeconds() {
+    @Test func finishedTurnIsStampedAndLiveForFiveSeconds() {
         store.replaceList([listed("a", status: "busy")], now: t0)
         #expect(store.liveSessions(now: t0).map(\.id) == ["a"])
         store.replaceList([listed("a", status: "idle")], now: t0.addingTimeInterval(10))
         let a = store.sessions[0]
         #expect(a.turnFinishedAt == t0.addingTimeInterval(10))
         #expect(DisplayState.of(a, now: t0.addingTimeInterval(11)) == .finished)
-        #expect(store.liveSessions(now: t0.addingTimeInterval(13.9)).map(\.id) == ["a"])
-        #expect(store.anyJustFinished(now: t0.addingTimeInterval(13.9)))
-        #expect(store.liveSessions(now: t0.addingTimeInterval(14)).isEmpty)
+        #expect(store.liveSessions(now: t0.addingTimeInterval(14.9)).map(\.id) == ["a"])
+        #expect(store.anyJustFinished(now: t0.addingTimeInterval(14.9)))
+        #expect(store.liveSessions(now: t0.addingTimeInterval(15)).isEmpty)
         #expect(DisplayState.of(a, now: t0.addingTimeInterval(10 + 600)) == .idle)
         store.replaceList([listed("a", status: "busy")], now: t0.addingTimeInterval(20))
         #expect(store.sessions[0].turnFinishedAt == nil)

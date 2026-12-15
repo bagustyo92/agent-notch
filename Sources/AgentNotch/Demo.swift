@@ -196,6 +196,7 @@ final class DemoDriver {
     /// unless `-strip`, so its CPU can be measured (D42); `bench-idle` holds every session idle.
     /// Measure with `ps -o time= -p <pid>` over 20 s after an 8 s settle.
     private func runBench(_ scene: String) async {
+        if scene.hasSuffix("-strip") { notch?.autoHideLive = false }
         seed()
         try? await Task.sleep(for: .seconds(1))
         if scene.hasPrefix("bench-working") { set("demo-storefront", .busy, phase: .tool, tool: 0) }
@@ -207,7 +208,7 @@ final class DemoDriver {
         while true { try? await Task.sleep(for: .seconds(60)) }
     }
 
-    /// Each state the menu bar item can show, held long enough to capture (the check lasts 4 s).
+    /// Each state the menu bar item can show, held long enough to capture (the check lasts 5 s).
     private func runMenuBar() async {
         seed()
         await shot("idle")
