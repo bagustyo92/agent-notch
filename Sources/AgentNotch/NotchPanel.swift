@@ -246,8 +246,19 @@ final class NotchPanelController {
     private var collapseTask: Task<Void, Never>?
     private var highlightTask: Task<Void, Never>?
     private var shrinkTask: Task<Void, Never>?
+    private var liveHideTask: Task<Void, Never>?
+    private var liveAutoHide = LiveStripAutoHide()
     private var ticker: Task<Void, Never>?
     private var screenObserver: (any NSObjectProtocol)?
+
+    /// Pin `.live` open when false (used by `--demo bench-*-strip` so CPU benchmarks hold the strip).
+    var autoHideLive: Bool {
+        get { liveAutoHide.enabled }
+        set {
+            liveAutoHide.enabled = newValue
+            if !newValue { cancelLiveAutoHide() }
+        }
+    }
 
     static let hoverDelay: Duration = .milliseconds(150)
     static let collapseDelay: Duration = .milliseconds(300)
@@ -370,7 +381,12 @@ final class NotchPanelController {
         if state.finishFlash != flash { state.finishFlash = flash }
         let sidesLive = store.workingCount > 0 || store.waitingCount > 0 || flash
         if state.sidesLive != sidesLive { state.sidesLive = sidesLive }
-        if state.mode == .live, store.liveSessions(now: now).isEmpty { state.mode = .collapsed }
+        if state.mode == .live,
+           store.liveSessions(now: now).isEmpty || liveAutoHide.shouldCollapse(now: now, pointerInside: hotRect.contains(NSEvent.mouseLocation))
+        {
+            cancelLiveAutoHide()
+            state.mode = .collapsed
+        }
 
         let target = targetSize(now: now)
         if panel.ignoresMouseEvents != (state.mode != .expanded) { panel.ignoresMouseEvents = state.mode != .expanded }
@@ -400,7 +416,12 @@ final class NotchPanelController {
         case .collapsed, .live:
             let inside = hotRect.contains(location)
             if inside, event.type == .leftMouseDown { expand(); return }
-            if inside { scheduleExpand() } else { cancelExpand() }
+            if inside {
+                scheduleExpand()
+            } else {
+                cancelExpand()
+                if state.mode == .live { checkLiveAutoHide() }
+            }
         case .expanded:
             if shapeRect.contains(location) { cancelCollapse() } else { scheduleCollapse() }
         }
@@ -430,15 +451,47 @@ final class NotchPanelController {
 
     private func cancelCollapse() { collapseTask?.cancel(); collapseTask = nil }
 
+    /// D47: collapse an auto-opened live strip back to the compact notch after 5 s, resetting on
+    /// every new attention event.
+    private func scheduleLiveAutoHide(now: Date = Date()) {
+        liveHideTask?.cancel()
+        liveHideTask = nil
+        liveAutoHide.arm(at: now)
+        guard liveAutoHide.deadline != nil else { return }
+        liveHideTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, let wait = self.liveAutoHide.remaining(now: Date()) else { return }
+                if wait <= 0 { break }
+                try? await Task.sleep(for: .seconds(wait))
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.liveHideTask = nil
+            self.checkLiveAutoHide()
+        }
+    }
+
+    private func cancelLiveAutoHide() {
+        liveHideTask?.cancel()
+        liveHideTask = nil
+        liveAutoHide.disarm()
+    }
+
+    private func checkLiveAutoHide() {
+        guard state.mode == .live,
+              liveAutoHide.shouldCollapse(now: Date(), pointerInside: hotRect.contains(NSEvent.mouseLocation))
+        else { return }
+        collapse()
+    }
+
     /// Hovering acknowledges the live strip (Q11): leaving collapses it until the next event.
     func expand() {
-        cancelExpand()
+        cancelExpand(); cancelLiveAutoHide()
         state.mode = .expanded
         relayout()
     }
 
     func collapse() {
-        cancelExpand(); cancelCollapse()
+        cancelExpand(); cancelCollapse(); cancelLiveAutoHide()
         state.message = nil
         state.highlightId = nil
         state.list.reset()
@@ -446,8 +499,9 @@ final class NotchPanelController {
         relayout()
     }
 
-    /// D13, Q11: a session started working, needs you, or finished. Collapsed → open the live strip
-    /// (unless switched off, Q16); expanded → outline that row for 2.5 s instead.
+    /// D13, Q11, D47: a session started working, needs you, or finished. Collapsed → open the live
+    /// strip briefly (unless switched off, Q16) and auto-hide after 5 s; already live → reset the
+    /// timer; expanded → outline that row for 2.5 s instead.
     func attention(_ session: Session, kind: AttentionKind) {
         // The store fires mid-merge, before it publishes; act once the new list is visible.
         Task { @MainActor [weak self] in self?.applyAttention(session, kind: kind) }
@@ -467,8 +521,10 @@ final class NotchPanelController {
         case .collapsed:
             guard settings.autoOpen else { return }
             state.mode = .live
+            scheduleLiveAutoHide()
             relayout()
         case .live:
+            scheduleLiveAutoHide()
             relayout()
         }
     }

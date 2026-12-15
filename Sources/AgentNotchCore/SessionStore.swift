@@ -28,8 +28,8 @@ public final class SessionStore {
     /// The most recent attention events (at most `attentionLogLimit`); tests read it, the UI ignores it.
     @ObservationIgnored public private(set) var attentionLog: [AttentionEvent] = []
     public static let attentionLogLimit = 50
-    /// How long a finished turn keeps the live strip and the green check up (Q12).
-    public static let finishFlash: TimeInterval = 4
+    /// How long a finished turn keeps the live strip and the green check up (Q12, D47).
+    public static let finishFlash: TimeInterval = 5
     /// An unfinished subagent whose transcript has not grown for this long is dropped: its process
     /// was killed without the meta file saying so. The same whether the parent works or is idle: a
     /// fork waiting on a long foreground command writes nothing meanwhile (D41).

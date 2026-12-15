@@ -471,7 +471,7 @@ struct LiveStripView: View {
             }
             .frame(height: ListMetrics.stripSession)
         case .subagent(let agent, let sessionId, _):
-            // A just-finished parent keeps its running subagents here for 4 s, as Background (D41).
+            // A just-finished parent keeps its running subagents here for 5 s, as Background (D41, D47).
             let state = DisplayState.of(agent, parent: store.session(id: sessionId)?.status ?? .working)
             HStack(spacing: 6) {
                 TreeConnector(level: 1).frame(width: 22)
