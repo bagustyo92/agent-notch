@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.1
+
+- **Dynamic-Island-style live strip auto-hide.** When `Pop open automatically` is enabled, attention events (`started`, `needsYou`, `finished`) now show the live strip briefly for 5 seconds and automatically collapse back to the compact notch wings (or the compact `230×32` live pill on non-notch displays). New attention events reset the 5-second timer, hovering defers auto-hide without losing the target, and `finishFlash` is aligned to 5 seconds.
+- **Orca-hosted Antigravity session discovery.** Dynamically discovers and watches per-session Antigravity app-data directories under `~/Library/Application Support/orca/agy-sessions/` across SQLite reading, FSEvents watching, and process probing so Orca-hosted Antigravity sessions appear automatically.
+
 ## 0.7.0
 
 - **App version and one-click in-place updates.** The menu bar dropdown footer now shows `AgentNotch <version>` next to the Claude Code compatibility line, plus a manual **Check for Updates** button (hidden when running unbundled via `swift run`).
